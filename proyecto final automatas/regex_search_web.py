@@ -23,16 +23,50 @@ from __future__ import annotations
 import html
 import json
 import re
+import socket
+import ssl
+import traceback
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Tuple
 
 DEFAULT_PORT = 8000
-MAX_TEXT_SIZE = 3 * 1024 * 1024  # 3 MB (para texto recibido y descargas)
+DEFAULT_HOST = "0.0.0.0"  # 0.0.0.0 permite acceso desde red local, 127.0.0.1 solo localhost
+MAX_TEXT_SIZE = 3 * 1024 * 1024
+
+
+def normalize_url_for_download(url: str) -> str:
+    """Convierte enlaces de Google Drive a URLs de descarga directa."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return url
+
+    host = parsed.netloc.lower()
+    if host in {"drive.google.com", "docs.google.com"}:
+        query_params = urllib.parse.parse_qs(parsed.query)
+        path_parts = [part for part in parsed.path.split("/") if part]
+        file_id = ""
+
+        if len(path_parts) >= 3 and path_parts[0] == "file" and path_parts[1] == "d":
+            file_id = path_parts[2]
+        else:
+            file_id = (query_params.get("id") or [""])[0]
+
+        if file_id:
+            base = "https://drive.google.com/uc"
+            query_items = {"export": "download", "id": file_id}
+            resourcekey = (query_params.get("resourcekey") or [""])[0]
+            if resourcekey:
+                query_items["resourcekey"] = resourcekey
+            normalized = f"{base}?{urllib.parse.urlencode(query_items)}"
+            return normalized
+    return url
 
 
 def parse_js_style_pattern(raw: str) -> Tuple[str, int]:
-    """Permite patrones tipo /expresión/flags (estilo JavaScript)."""
+    """Parsea patrones estilo JavaScript (/regex/flags) y retorna el patrón y flags de Python."""
     pattern = raw
     flags = 0
     stripped = raw.strip()
@@ -51,11 +85,11 @@ def parse_js_style_pattern(raw: str) -> Tuple[str, int]:
                     flags |= re.DOTALL
                 elif flag == "x":
                     flags |= re.VERBOSE
-                # otros flags (g, etc.) se ignoran porque Python no los requiere
     return pattern, flags
 
 
 def find_matches_list_mode(text: str, pattern: re.Pattern) -> List[str]:
+    """Busca todas las coincidencias y retorna una lista con formato 'Línea:posición: texto'."""
     hits: List[str] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         for match in pattern.finditer(line):
@@ -64,6 +98,7 @@ def find_matches_list_mode(text: str, pattern: re.Pattern) -> List[str]:
 
 
 def highlight_line(line: str, pattern: re.Pattern) -> Tuple[str, int]:
+    """Marca las coincidencias en una línea con etiquetas <mark> HTML y retorna el HTML y el conteo."""
     segments: List[str] = []
     last = 0
     count = 0
@@ -78,6 +113,7 @@ def highlight_line(line: str, pattern: re.Pattern) -> Tuple[str, int]:
 
 
 def mark_mode_output(text: str, pattern: re.Pattern) -> Tuple[str, int]:
+    """Genera el texto completo con líneas numeradas y coincidencias marcadas en HTML."""
     lines: List[str] = []
     total = 0
     for lineno, line in enumerate(text.splitlines(), start=1):
@@ -88,7 +124,7 @@ def mark_mode_output(text: str, pattern: re.Pattern) -> Tuple[str, int]:
 
 
 def build_html_page() -> str:
-    """Devuelve el HTML principal con la interfaz y el script frontend."""
+    """Genera la página HTML completa con interfaz, estilos CSS y lógica JavaScript."""
     return f"""<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -235,11 +271,6 @@ def build_html_page() -> str:
       color: #be123c;
       border-color: rgba(225, 29, 72, 0.35);
     }}
-    .alert.warning {{
-      background: #fef3c7;
-      color: #b45309;
-      border-color: rgba(251, 191, 36, 0.4);
-    }}
     .badge {{
       background: rgba(217, 70, 239, 0.18);
       color: #7e1953;
@@ -302,8 +333,11 @@ def build_html_page() -> str:
       <fieldset>
         <legend>Expresión Regular</legend>
         <label for="pattern">Patrón:</label>
-        <input type="text" id="pattern" name="pattern" required placeholder="Por ejemplo: \\b\\d{{4}}\\b o /\\b[A-Z][a-z]+/i">
-        <p style="font-size:0.9rem;color:#7a3a7d;">Puedes usar la sintaxis de Python o /expresión/flags (g, i, m, s, x).</p>
+        <input type="text" id="pattern" name="pattern" required placeholder="Ejemplos: [A-Z] o /\\b[A-Z][a-z]+/i o \\d{{4}}">
+        <p style="font-size:0.9rem;color:#7a3a7d;">
+          Formatos soportados: sintaxis Python ([A-Z], \\w+, etc.) o estilo JavaScript (/patrón/flags).<br>
+          Flags disponibles: i (ignorar mayúsculas), m (multilínea), s (. incluye \\n), x (verbose).
+        </p>
       </fieldset>
 
       <fieldset>
@@ -405,10 +439,6 @@ def build_html_page() -> str:
         return;
       }}
 
-      if (data.warnings && data.warnings.length) {{
-        alerts.innerHTML = renderAlerts(data.warnings, "warning");
-      }}
-
       const badge = `<span class="badge">Coincidencias: ${{data.match_count}}</span>`;
       const title = data.mode === "list" ? "Resultados (lista)" : "Resultados (texto marcado)";
       const extraClass = data.mode === "mark" ? "result-block marked" : "result-block";
@@ -432,10 +462,14 @@ def build_html_page() -> str:
           body: JSON.stringify(payload),
         }});
 
-        if (!resp.ok) {{
-          throw new Error("Error al comunicarse con el servidor.");
-        }}
         const data = await resp.json();
+        
+        if (!resp.ok) {{
+          alerts.innerHTML = renderAlerts([data.error || "Error al comunicarse con el servidor."], "error");
+          results.innerHTML = "";
+          return;
+        }}
+        
         renderResults(data);
       }} catch (err) {{
         alerts.innerHTML = renderAlerts([err.message], "error");
@@ -470,7 +504,10 @@ def build_html_page() -> str:
 
 
 class RegexSearchHandler(BaseHTTPRequestHandler):
+    """Manejador HTTP que sirve la página principal y procesa búsquedas de regex."""
+    
     def do_GET(self) -> None:  # noqa: N802
+        """Sirve la página HTML principal en la ruta raíz."""
         if self.path in ("/", "/index.html"):
             body = build_html_page().encode("utf-8")
             self.send_response(200)
@@ -482,13 +519,17 @@ class RegexSearchHandler(BaseHTTPRequestHandler):
             self.send_error(404, "No encontrado")
 
     def do_POST(self) -> None:  # noqa: N802
+        """Recibe peticiones POST en /search con el payload JSON para procesar búsquedas."""
         if self.path != "/search":
             self.send_error(404, "No encontrado")
             return
 
         length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0 or length > MAX_TEXT_SIZE * 2:
-            self._send_json({"error": "Solicitud inválida."}, status=400)
+        if length <= 0:
+            self._send_json({"error": "Solicitud inválida: sin contenido."}, status=400)
+            return
+        if length > MAX_TEXT_SIZE * 4:
+            self._send_json({"error": "Solicitud demasiado grande."}, status=413)
             return
 
         try:
@@ -498,11 +539,16 @@ class RegexSearchHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "No se pudo interpretar la solicitud."}, status=400)
             return
 
-        response = self._handle_search(payload)
-        status = 200 if "error" not in response else 400
-        self._send_json(response, status=status)
+        try:
+            response = self._handle_search(payload)
+            status = 200 if "error" not in response else 400
+            self._send_json(response, status=status)
+        except Exception as exc:
+            traceback.print_exc()
+            self._send_json({"error": f"Error interno del servidor: {type(exc).__name__}: {exc}"}, status=500)
 
     def _handle_search(self, payload: Dict[str, str]) -> Dict[str, object]:
+        """Procesa la búsqueda: obtiene el texto (archivo/URL/inline), aplica el regex y retorna resultados."""
         source = (payload.get("source") or "inline").lower()
         mode = (payload.get("mode") or "list").lower()
 
@@ -516,7 +562,6 @@ class RegexSearchHandler(BaseHTTPRequestHandler):
         except re.error as exc:
             return {"error": f"Error en la expresión regular: {exc}"}
 
-        warnings: List[str] = []
         text = ""
 
         if source == "file":
@@ -527,41 +572,90 @@ class RegexSearchHandler(BaseHTTPRequestHandler):
             url = (payload.get("url") or "").strip()
             if not url:
                 return {"error": "Debes ingresar la URL a descargar."}
+            
             try:
-                with urllib.request.urlopen(url, timeout=10) as resp:
+                parsed = urllib.parse.urlparse(url)
+                if parsed.scheme not in ("http", "https"):
+                    return {"error": "Solo se permiten URLs con esquema http o https."}
+            except Exception:
+                return {"error": "La URL proporcionada no es válida."}
+            
+            normalized_url = normalize_url_for_download(url)
+            
+            ssl_context = ssl.create_default_context()
+            
+            try:
+                request = urllib.request.Request(
+                    normalized_url,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+                    }
+                )
+                
+                with urllib.request.urlopen(request, timeout=15, context=ssl_context) as resp:
                     raw = resp.read(MAX_TEXT_SIZE + 1)
                     if len(raw) > MAX_TEXT_SIZE:
                         return {"error": "El contenido descargado supera el tamaño máximo permitido (3 MB)."}
+                    
                     try:
                         text = raw.decode("utf-8")
                     except UnicodeDecodeError:
-                        text = raw.decode("latin-1")
-                        warnings.append("El contenido no estaba en UTF-8; se intentó decodificar en latin-1.")
+                        try:
+                            text = raw.decode("latin-1")
+                        except Exception:
+                            return {"error": "No se pudo decodificar el contenido descargado."}
+                            
+            except ssl.SSLError as exc:
+                if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                    try:
+                        ssl_context_unverified = ssl._create_unverified_context()
+                        with urllib.request.urlopen(request, timeout=15, context=ssl_context_unverified) as resp:
+                            raw = resp.read(MAX_TEXT_SIZE + 1)
+                            if len(raw) > MAX_TEXT_SIZE:
+                                return {"error": "El contenido descargado supera el tamaño máximo permitido (3 MB)."}
+                            
+                            try:
+                                text = raw.decode("utf-8")
+                            except UnicodeDecodeError:
+                                try:
+                                    text = raw.decode("latin-1")
+                                except Exception:
+                                    return {"error": "No se pudo decodificar el contenido descargado."}
+                    except Exception:
+                        return {"error": f"Error SSL: {exc}. Reinstala los certificados ejecutando: /Applications/Python\\ 3.*/Install\\ Certificates.command"}
+                else:
+                    return {"error": f"Error SSL: {exc}"}
+            except urllib.error.HTTPError as exc:
+                return {"error": f"Error HTTP {exc.code}: {exc.reason}"}
+            except urllib.error.URLError as exc:
+                return {"error": f"Error al conectar con la URL: {exc.reason}"}
+            except TimeoutError:
+                return {"error": "La descarga excedió el tiempo límite (15 segundos)."}
             except Exception as exc:
-                return {"error": f"No se pudo descargar la URL: {exc}"}
+                return {"error": f"Error inesperado al descargar: {type(exc).__name__}: {exc}"}
         else:
             text = payload.get("text") or ""
             if len(text.encode("utf-8")) > MAX_TEXT_SIZE:
                 return {"error": "El texto ingresado supera el tamaño máximo permitido (3 MB)."}
 
-        if mode == "mark":
-            result_html, match_count = mark_mode_output(text, compiled)
-        else:
-            hits = find_matches_list_mode(text, compiled)
-            result_html = html.escape("\n".join(hits))
-            match_count = len(hits)
-
-        # eliminar cadenas vacías en warnings (por seguridad)
-        warnings = [w for w in warnings if w]
+        try:
+            if mode == "mark":
+                result_html, match_count = mark_mode_output(text, compiled)
+            else:
+                hits = find_matches_list_mode(text, compiled)
+                result_html = html.escape("\n".join(hits))
+                match_count = len(hits)
+        except Exception as exc:
+            return {"error": f"Error al procesar coincidencias: {type(exc).__name__}: {exc}"}
 
         return {
             "mode": mode,
             "result_html": result_html,
             "match_count": match_count,
-            "warnings": warnings,
         }
 
     def _send_json(self, data: Dict[str, object], status: int = 200) -> None:
+        """Envía una respuesta HTTP en formato JSON con el código de estado especificado."""
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -570,17 +664,56 @@ class RegexSearchHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def main(port: int = DEFAULT_PORT) -> None:
-    server = ThreadingHTTPServer(("127.0.0.1", port), RegexSearchHandler)
-    print(f"Servidor iniciado en http://localhost:{port}")
-    print("Presiona Ctrl+C para detenerlo.")
+def get_local_ip() -> str:
+    """Obtiene la dirección IP local de la máquina."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        local_ip = s.getsockname()[0]
+        s.close()
+        return local_ip
+    except Exception:
+        return "No detectada"
+
+
+def main(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST) -> None:
+    """Inicia el servidor HTTP y espera conexiones hasta Ctrl+C."""
+    server = ThreadingHTTPServer((host, port), RegexSearchHandler)
+    
+    print("=" * 60)
+    print("  SERVIDOR DE BÚSQUEDA DE EXPRESIONES REGULARES")
+    print("=" * 60)
+    print(f"\n✓ Servidor iniciado correctamente\n")
+    
+    if host == "0.0.0.0":
+        local_ip = get_local_ip()
+        print("Acceso LOCAL:")
+        print(f"  • http://localhost:{port}")
+        print(f"  • http://127.0.0.1:{port}")
+        print()
+        print("Acceso desde RED LOCAL:")
+        print(f"  • http://{local_ip}:{port}")
+        print()
+        print("⚠️  NOTA: Asegúrate de que tu firewall permita conexiones")
+        print(f"    entrantes en el puerto {port}")
+    else:
+        print(f"Acceso LOCAL (solo esta computadora):")
+        print(f"  • http://{host}:{port}")
+    
+    print("\n" + "=" * 60)
+    print("Presiona Ctrl+C para detener el servidor")
+    print("=" * 60 + "\n")
+    
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nServidor detenido por el usuario.")
+        print("\n\n" + "=" * 60)
+        print("  Servidor detenido por el usuario")
+        print("=" * 60)
     finally:
         server.server_close()
 
 
 if __name__ == "__main__":
     main()
+    
